@@ -997,7 +997,6 @@ pub(super) struct OutboundPayments {
 	chain_hash: ChainHash,
 	pub(super) pending_outbound_payments: Mutex<HashMap<PaymentId, PendingOutboundPayment>>,
 	awaiting_invoice: AtomicBool,
-	retry_lock: Mutex<()>,
 }
 
 impl OutboundPayments {
@@ -1018,7 +1017,6 @@ impl OutboundPayments {
 			chain_hash,
 			pending_outbound_payments: Mutex::new(pending_outbound_payments),
 			awaiting_invoice: AtomicBool::new(has_invoice_requests),
-			retry_lock: Mutex::new(()),
 		}
 	}
 }
@@ -1616,7 +1614,6 @@ impl OutboundPayments {
 		IH: Fn() -> InFlightHtlcs,
 		FH: Fn() -> Vec<ChannelDetails>,
 	{
-		let _single_thread = self.retry_lock.lock().unwrap();
 		let mut should_persist = false;
 		loop {
 			let mut outbounds = self.pending_outbound_payments.lock().unwrap();
