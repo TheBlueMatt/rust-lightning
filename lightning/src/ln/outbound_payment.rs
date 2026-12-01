@@ -997,8 +997,6 @@ pub(super) struct OutboundPayments {
 	chain_hash: ChainHash,
 	pub(super) pending_outbound_payments: Mutex<HashMap<PaymentId, PendingOutboundPayment>>,
 	awaiting_invoice: AtomicBool,
-	/// Held while finding a route for and sending a retry, so that concurrent retries can't each
-	/// route for the same shortfall and together overpay or exceed the fee budget.
 	retry_lock: Mutex<()>,
 }
 
@@ -1401,7 +1399,6 @@ impl OutboundPayments {
 			payment_hash, result
 		);
 		if let Err(e) = result {
-			let _single_thread = self.retry_lock.lock().unwrap();
 			self.handle_pay_route_err(
 				e, payment_id, payment_hash, route, route_params, onion_session_privs, router, first_hops,
 				&inflight_htlcs, entropy_source, node_signer, best_block_height,  pending_events,
@@ -1796,7 +1793,6 @@ impl OutboundPayments {
 		log_info!(logger, "Sending payment with id {} and hash {} returned {:?}",
 			payment_id, payment_hash, res);
 		if let Err(e) = res {
-			let _single_thread = self.retry_lock.lock().unwrap();
 			self.handle_pay_route_err(
 				e, payment_id, payment_hash, route, route_params, onion_session_privs, router, first_hops,
 				&inflight_htlcs, entropy_source, node_signer, best_block_height, pending_events,
@@ -1808,7 +1804,7 @@ impl OutboundPayments {
 
 	#[rustfmt::skip]
 	fn find_route_and_send_payment<R: Router, NS: NodeSigner, ES: EntropySource, IH, SP, L: Logger>(
-		&self, payment_hash: PaymentHash, payment_id: PaymentId, mut route_params: RouteParameters,
+		&self, payment_hash: PaymentHash, payment_id: PaymentId, route_params: RouteParameters,
 		router: &R, first_hops: Vec<ChannelDetails>, inflight_htlcs: &IH, entropy_source: &ES,
 		node_signer: &NS, best_block_height: u32,
 		pending_events: &Mutex<VecDeque<(events::Event, Option<EventCompletionAction>)>>,
@@ -1823,16 +1819,6 @@ impl OutboundPayments {
 				log_error!(logger, "Payment params expired on retry, abandoning payment {}", &payment_id);
 				self.abandon_payment(payment_id, PaymentFailureReason::PaymentExpired, pending_events);
 				return
-			}
-		}
-
-		// The parameters may predate fees spent by another retry, so don't exceed what's left.
-		if let Some(PendingOutboundPayment::Retryable {
-			payment_hash: hash, remaining_max_total_routing_fee_msat: Some(remaining), ..
-		}) = self.pending_outbound_payments.lock().unwrap().get(&payment_id) {
-			if *hash == payment_hash {
-				route_params.max_total_routing_fee_msat = Some(route_params
-					.max_total_routing_fee_msat.map_or(*remaining, |max| max.min(*remaining)));
 			}
 		}
 
@@ -1886,6 +1872,19 @@ impl OutboundPayments {
 							custom_tlvs, pending_amt_msat, invoice_request, onion_total_msat,
 							remaining_max_total_routing_fee_msat, ..
 						} => {
+							// Another retry may have been sent while we were finding a route, leaving
+							// less of the payment unpaid or less of its fee budget than we routed
+							// for. If so, our route may overpay or exceed the budget, so drop it and
+							// leave anything still unpaid to be retried from the payment's current
+							// state.
+							let unpaid_msat = requested_total_msat.saturating_sub(*pending_amt_msat);
+							let fee_budget_shrank = remaining_max_total_routing_fee_msat.map_or(false,
+								|remaining| remaining < route_params.max_total_routing_fee_msat.unwrap_or(u64::MAX));
+							if unpaid_msat < route_params.final_value_msat || fee_budget_shrank {
+								log_trace!(logger, "Payment with ID {} changed while finding a route for a retry", &payment_id);
+								return
+							}
+
 							// `requested_total_msat` is the amount originally requested for the
 							// payment. A route may exceed it to reach the recipient's
 							// `htlc_minimum_msat`, with any such overpayment counted against the
@@ -4104,7 +4103,8 @@ mod tests {
 	const RETRY_TEST_PAYMENT_ID: PaymentId = PaymentId([2; 32]);
 
 	/// Sends an 11 msat payment with the given fee budget from another thread while this thread
-	/// runs `before_retry_loop` followed by the background retry loop. The payment is either for a
+	/// runs `before_retry_loop` followed by the background retry loop. Once the payment has been
+	/// sent, the retry loop runs again to retry anything left unpaid. The payment is either for a
 	/// BOLT 12 invoice or sent directly to a node.
 	#[cfg(feature = "std")]
 	fn send_payment_alongside_retry_loop<R, SP>(
@@ -4125,6 +4125,19 @@ mod tests {
 		let pending_events = Mutex::new(VecDeque::new());
 
 		let retry_strategy = Retry::Attempts(5);
+		let retry_payments = || {
+			outbound_payments.check_retry_payments(
+				router,
+				|| vec![],
+				|| InFlightHtlcs::new(),
+				&keys_manager,
+				&keys_manager,
+				0,
+				&pending_events,
+				send_payment_along_path,
+				&log,
+			);
+		};
 
 		std::thread::scope(|scope| {
 			scope.spawn(|| {
@@ -4208,47 +4221,50 @@ mod tests {
 			});
 
 			before_retry_loop(&outbound_payments);
-			outbound_payments.check_retry_payments(
-				router,
-				|| vec![],
-				|| InFlightHtlcs::new(),
-				&keys_manager,
-				&keys_manager,
-				0,
-				&pending_events,
-				send_payment_along_path,
-				&log,
-			);
+			retry_payments();
 		});
+		retry_payments();
 
 		outbound_payments
 	}
 
 	#[test]
 	#[cfg(feature = "std")]
-	fn immediate_and_background_retries_do_not_overpay() {
-		do_immediate_and_background_retries_do_not_overpay(false);
-		do_immediate_and_background_retries_do_not_overpay(true);
+	fn concurrent_retries_do_not_overpay() {
+		for bolt12 in [false, true] {
+			do_concurrent_retries_do_not_overpay(bolt12, false);
+			do_concurrent_retries_do_not_overpay(bolt12, true);
+		}
 	}
 
 	#[cfg(feature = "std")]
-	fn do_immediate_and_background_retries_do_not_overpay(bolt12: bool) {
+	fn do_concurrent_retries_do_not_overpay(bolt12: bool, immediate_retry_sends_first: bool) {
 		// The payment is split into paths of 10 and 1 msat, the latter of which fails to send.
-		// While the immediate retry of that 1 msat is routing, the background retry loop runs and
-		// must not also send a retry for it.
+		// The immediate retry of that 1 msat and the background retry loop both find a route for
+		// it, but only the first to send it may do so.
 		let find_route_calls = AtomicUsize::new(0);
-		let (first_retry_routing, first_retry_routing_rx) = mpsc::sync_channel(1);
-		let (other_retry_routing, other_retry_routed) = mpsc::sync_channel(1);
-		let other_retry_routed = std::sync::Mutex::new(other_retry_routed);
+		let (immediate_retry_routing, immediate_retry_routing_rx) = mpsc::sync_channel(1);
+		let (background_retry_routing, background_retry_routing_rx) = mpsc::sync_channel(1);
+		let background_retry_routing_rx = std::sync::Mutex::new(background_retry_routing_rx);
+		let (retry_sent, retry_sent_rx) = mpsc::sync_channel(1);
+		let retry_sent_rx = std::sync::Mutex::new(retry_sent_rx);
+		let wait_for = |rx: &std::sync::Mutex<mpsc::Receiver<()>>| {
+			rx.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+		};
 		let router = ClosureRouter(|route_params: &RouteParameters| {
 			let call = find_route_calls.fetch_add(1, Ordering::AcqRel);
 			if call == 1 {
-				// Give a concurrent retry the chance to route for the same shortfall.
-				first_retry_routing.send(()).unwrap();
-				let other_retry_routed = other_retry_routed.lock().unwrap();
-				let _ = other_retry_routed.recv_timeout(Duration::from_millis(100));
-			} else if call > 1 {
-				let _ = other_retry_routing.try_send(());
+				immediate_retry_routing.send(()).unwrap();
+				if immediate_retry_sends_first {
+					wait_for(&background_retry_routing_rx);
+				} else {
+					wait_for(&retry_sent_rx);
+				}
+			} else if call == 2 {
+				background_retry_routing.send(()).unwrap();
+				if immediate_retry_sends_first {
+					wait_for(&retry_sent_rx);
+				}
 			}
 			let scid = 10 * call as u64;
 			match route_params.final_value_msat {
@@ -4261,13 +4277,15 @@ mod tests {
 		});
 
 		let send_count = AtomicUsize::new(0);
-		let send_payment_along_path = |_: SendAlongPathArgs| {
-			if send_count.fetch_add(1, Ordering::AcqRel) == 1 {
-				Err(APIError::ChannelUnavailable { err: "test".to_owned() })
-			} else {
-				Ok(())
-			}
-		};
+		let send_payment_along_path =
+			|_: SendAlongPathArgs| match send_count.fetch_add(1, Ordering::AcqRel) {
+				1 => Err(APIError::ChannelUnavailable { err: "test".to_owned() }),
+				2 => {
+					retry_sent.send(()).unwrap();
+					Ok(())
+				},
+				_ => Ok(()),
+			};
 
 		let outbound_payments = send_payment_alongside_retry_loop(
 			bolt12,
@@ -4275,10 +4293,11 @@ mod tests {
 			&router,
 			&send_payment_along_path,
 			|_| {
-				first_retry_routing_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+				immediate_retry_routing_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 			},
 		);
 
+		assert_eq!(find_route_calls.load(Ordering::Acquire), 3);
 		assert_eq!(send_count.load(Ordering::Acquire), 3);
 		let outbounds = outbound_payments.pending_outbound_payments.lock().unwrap();
 		match outbounds.get(&RETRY_TEST_PAYMENT_ID) {
@@ -4289,20 +4308,22 @@ mod tests {
 
 	#[test]
 	#[cfg(feature = "std")]
-	fn immediate_retry_fee_budget_not_stale() {
-		do_immediate_retry_fee_budget_not_stale(false);
-		do_immediate_retry_fee_budget_not_stale(true);
+	fn retry_within_fee_budget_spent_concurrently() {
+		do_retry_within_fee_budget_spent_concurrently(false);
+		do_retry_within_fee_budget_spent_concurrently(true);
 	}
 
 	#[cfg(feature = "std")]
-	fn do_immediate_retry_fee_budget_not_stale(bolt12: bool) {
+	fn do_retry_within_fee_budget_spent_concurrently(bolt12: bool) {
 		// With a 10 msat fee budget, the payment is split into 10 and 1 msat paths with a 1 msat
-		// fee each. The 1 msat path fails to send. Before the immediate retry runs, the 10 msat
-		// path fails back and the background loop retries it, spending 8 msat of the budget. The
-		// immediate retry must then not be given the budget as it was before that.
-		let find_route_calls = AtomicUsize::new(0);
+		// fee each. The 1 msat path fails to send, leaving 9 msat of the budget for its immediate
+		// retry. Meanwhile, the 10 msat path fails back and the background loop retries it for an
+		// 8 msat fee, which the immediate retry must not also spend.
 		let (resume_initial_send, resume_initial_send_rx) = mpsc::sync_channel(1);
 		let resume_initial_send_rx = std::sync::Mutex::new(resume_initial_send_rx);
+		let (background_retry_sent, background_retry_sent_rx) = mpsc::sync_channel(1);
+		let background_retry_sent_rx = std::sync::Mutex::new(background_retry_sent_rx);
+		let find_route_calls = AtomicUsize::new(0);
 		let router = ClosureRouter(|route_params: &RouteParameters| {
 			let scid = 10 * find_route_calls.fetch_add(1, Ordering::AcqRel) as u64;
 			match route_params.final_value_msat {
@@ -4310,14 +4331,19 @@ mod tests {
 					path_via_hop(route_params, scid, 10, 1),
 					path_via_hop(route_params, scid + 2, 1, 1),
 				],
-				// The background retry of the 10 msat path that failed back.
 				10 => {
-					let _ = resume_initial_send.try_send(());
+					resume_initial_send.send(()).unwrap();
 					vec![path_via_hop(route_params, scid, 10, 8)]
 				},
-				// The immediate retry of the 1 msat path uses whatever fee budget it was given.
+				// Retries of the 1 msat path spend their entire fee budget.
 				amount_msat => {
 					let fee_msat = route_params.max_total_routing_fee_msat.unwrap();
+					if fee_msat == 9 {
+						// Only the immediate retry was given a 9 msat budget. Let the background
+						// retry send before it.
+						let rx = background_retry_sent_rx.lock().unwrap();
+						rx.recv_timeout(Duration::from_secs(10)).unwrap();
+					}
 					vec![path_via_hop(route_params, scid, amount_msat, fee_msat)]
 				},
 			}
@@ -4328,13 +4354,18 @@ mod tests {
 		let sent_paths = std::sync::Mutex::new(Vec::new());
 		let send_payment_along_path = |args: SendAlongPathArgs| {
 			sent_paths.lock().unwrap().push((args.session_priv_bytes, args.path.clone()));
-			if send_count.fetch_add(1, Ordering::AcqRel) == 1 {
-				failing_send_reached.send(()).unwrap();
-				let rx = resume_initial_send_rx.lock().unwrap();
-				rx.recv_timeout(Duration::from_secs(10)).unwrap();
-				Err(APIError::ChannelUnavailable { err: "test".to_owned() })
-			} else {
-				Ok(())
+			match send_count.fetch_add(1, Ordering::AcqRel) {
+				1 => {
+					failing_send_reached.send(()).unwrap();
+					let rx = resume_initial_send_rx.lock().unwrap();
+					rx.recv_timeout(Duration::from_secs(10)).unwrap();
+					Err(APIError::ChannelUnavailable { err: "test".to_owned() })
+				},
+				2 => {
+					background_retry_sent.send(()).unwrap();
+					Ok(())
+				},
+				_ => Ok(()),
 			}
 		};
 
