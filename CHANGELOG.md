@@ -1,4 +1,4 @@
-# 0.3.0 - TODO - "TODO"
+# 0.3.0 - Dec 23, 2026 - "LLMs in the Tooth"
 
 Due to the rapid improvement in LLM-based bug finding, the 0.3 release features
 a large number of bug fixes ranging from minor to nontrivial. Also thanks to the
